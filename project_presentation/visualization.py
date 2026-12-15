@@ -462,3 +462,463 @@ def plot_coincidence_time(df, unit_conversion=1000):
     plt.show()
     
     return tau_measured
+
+
+def _resolve_diagnostic_column(
+    df: pd.DataFrame,
+    candidates: list[str],
+    manual: str | None = None,
+) -> str | None:
+    if manual is not None:
+        return manual if manual in df.columns else None
+    return next((column for column in candidates if column in df.columns), None)
+
+
+def _normalized_subtracted_histogram(
+    values_on: np.ndarray | pd.Series,
+    values_off: np.ndarray | pd.Series,
+    bins: np.ndarray,
+    n_off_windows: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    on_counts, _ = np.histogram(values_on, bins=bins)
+    off_counts, _ = np.histogram(values_off, bins=bins)
+    signal = on_counts - off_counts / n_off_windows
+    uncertainty = np.sqrt(on_counts + off_counts / n_off_windows**2)
+    area = float(np.sum(signal * np.diff(bins)))
+    if area <= 0:
+        return (
+            np.full_like(signal, np.nan, dtype=float),
+            np.full_like(uncertainty, np.nan, dtype=float),
+        )
+    return signal / area, uncertainty / area
+
+
+def _binned_selection_efficiency_purity(
+    df_on: pd.DataFrame,
+    df_off: pd.DataFrame,
+    probs_on: np.ndarray,
+    probs_off: np.ndarray,
+    threshold: float,
+    bins: np.ndarray,
+    n_off_windows: int,
+) -> dict[str, np.ndarray]:
+    selected_on = probs_on >= threshold
+    selected_off = probs_off >= threshold
+    h_on_pass, _ = np.histogram(df_on.loc[selected_on, "E_1"], bins=bins)
+    h_off_pass, _ = np.histogram(df_off.loc[selected_off, "E_1"], bins=bins)
+    h_on_fail, _ = np.histogram(df_on.loc[~selected_on, "E_1"], bins=bins)
+    h_off_fail, _ = np.histogram(df_off.loc[~selected_off, "E_1"], bins=bins)
+
+    signal_pass = h_on_pass - h_off_pass / n_off_windows
+    signal_fail = h_on_fail - h_off_fail / n_off_windows
+    signal_total = signal_pass + signal_fail
+    variance_pass = h_on_pass + h_off_pass / n_off_windows**2
+    variance_fail = h_on_fail + h_off_fail / n_off_windows**2
+
+    valid = (signal_pass >= 25.0) & (signal_total >= 25.0)
+    efficiency = np.where(valid, signal_pass / np.maximum(signal_total, 1.0), np.nan)
+    efficiency_error = np.where(
+        valid,
+        np.sqrt((1.0 - efficiency) ** 2 * variance_pass + efficiency**2 * variance_fail)
+        / np.maximum(signal_total, 1.0),
+        np.nan,
+    )
+    purity = np.where(valid, signal_pass / np.maximum(h_on_pass, 1.0), np.nan)
+    purity_error = np.where(
+        valid,
+        np.sqrt(
+            (1.0 - purity) ** 2 / np.maximum(h_on_pass, 1.0)
+            + h_off_pass / (n_off_windows**2 * np.maximum(h_on_pass, 1.0) ** 2)
+        ),
+        np.nan,
+    )
+    return {
+        "ok": valid,
+        "eff": efficiency,
+        "eff_err": efficiency_error,
+        "pur": purity,
+        "pur_err": purity_error,
+    }
+
+
+def plot_selection_diagnostics(
+    cache: list[dict],
+    on_pairs_near: pd.DataFrame,
+    off_pairs_near: pd.DataFrame,
+    on_pairs_far: pd.DataFrame,
+    off_pairs_far: pd.DataFrame,
+    *,
+    n_off_windows: int,
+    thresholds: np.ndarray,
+    e_bins: np.ndarray,
+    e_centers: np.ndarray,
+    col_e2: str | None = None,
+    col_dt: str | None = None,
+    col_dr: str | None = None,
+) -> tuple[Figure, ...]:
+    """Plot threshold, energy, score, and selected-observable diagnostics.
+
+    ``cache`` contains the model scores and precomputed scan/bin metrics built
+    in the notebook. The function owns only the reusable plotting logic.
+    """
+    if not cache:
+        raise ValueError("cache must contain at least one model's diagnostics.")
+    if len(cache) > 2:
+        raise ValueError("At most two models are supported by the current plot styles.")
+    if not isinstance(n_off_windows, (int, np.integer)) or n_off_windows < 1:
+        raise ValueError("n_off_windows must be a positive integer.")
+    if e_bins.ndim != 1 or len(e_bins) < 2 or np.any(np.diff(e_bins) <= 0):
+        raise ValueError("e_bins must contain at least two increasing edges.")
+    if len(e_centers) != len(e_bins) - 1:
+        raise ValueError("e_centers must contain one value for each energy bin.")
+    if thresholds.ndim != 1 or len(thresholds) == 0:
+        raise ValueError("thresholds must be a non-empty one-dimensional array.")
+
+    figures: list[Figure] = []
+    cuts = thresholds
+
+    fig, axes = plt.subplots(
+        len(cache), 2, figsize=(12.5, 4.3 * len(cache)), sharex=True, sharey="col"
+    )
+    axes = np.atleast_2d(axes)
+    for row, diagnostic in enumerate(cache):
+        ax1, ax2 = axes[row]
+        near, far = diagnostic["scan_n"], diagnostic["scan_f"]
+        threshold, tag = diagnostic["thr"], diagnostic["tag"]
+
+        ax1.plot(cuts, near["eff"], color="tab:blue", lw=2.0, label="Near (data-driven)")
+        ax1.fill_between(
+            cuts, near["eff"] - near["eff_err"], near["eff"] + near["eff_err"],
+            color="tab:blue", alpha=0.2,
+        )
+        ax1.plot(cuts, far["eff"], color="tab:red", lw=2.0, linestyle="--", label="Far (data-driven)")
+        ax1.fill_between(
+            cuts, far["eff"] - far["eff_err"], far["eff"] + far["eff_err"],
+            color="tab:red", alpha=0.2,
+        )
+        ax1.axvline(threshold, color="black", linestyle=":", lw=1.4, label=rf"$T^* = {threshold:.4f}$")
+        ax1.set_ylabel(r"Signal Efficiency $\varepsilon(T)$")
+        ax1.set_title(f"{tag}: Selection Efficiency (Near vs. Far)")
+        ax1.set_ylim(0.5, 1.05)
+        ax1.legend()
+        ax1.grid(alpha=0.3)
+
+        near_ok = near["n_on"] >= 50
+        far_ok = far["n_on"] >= 50
+        ax2.plot(cuts[near_ok], near["pur"][near_ok], color="tab:blue", lw=2.0, label="Near Purity")
+        ax2.fill_between(
+            cuts[near_ok], near["pur"][near_ok] - near["pur_err"][near_ok],
+            np.minimum(1.0, near["pur"][near_ok] + near["pur_err"][near_ok]),
+            color="tab:blue", alpha=0.2,
+        )
+        ax2.plot(
+            cuts[far_ok], far["pur"][far_ok], color="tab:red", lw=2.0,
+            linestyle="--", label="Far Purity",
+        )
+        ax2.fill_between(
+            cuts[far_ok], far["pur"][far_ok] - far["pur_err"][far_ok],
+            np.minimum(1.0, far["pur"][far_ok] + far["pur_err"][far_ok]),
+            color="tab:red", alpha=0.2,
+        )
+        ax2.axvline(threshold, color="black", linestyle=":", lw=1.4, label=rf"$T^* = {threshold:.4f}$")
+        ax2.set_ylabel(r"Sample Purity $S(T) / N_{\mathrm{on}}(T)$")
+        ax2.set_title(f"{tag}: Detector-Specific Purity vs. Threshold")
+        ax2.set_ylim(0.0, 1.05)
+        ax2.legend()
+        ax2.grid(alpha=0.3)
+
+    axes[-1, 0].set_xlabel(r"Raw Classifier Score Threshold $T$")
+    axes[-1, 1].set_xlabel(r"Raw Classifier Score Threshold $T$")
+    fig.tight_layout()
+    plt.show()
+    figures.append(fig)
+
+    fig, axes = plt.subplots(
+        len(cache), 2, figsize=(12.5, 4.3 * len(cache)), sharex=True, sharey="col"
+    )
+    axes = np.atleast_2d(axes)
+    for row, diagnostic in enumerate(cache):
+        ax1, ax2 = axes[row]
+        near = _binned_selection_efficiency_purity(
+            on_pairs_near,
+            off_pairs_near,
+            diagnostic["p_on_n"],
+            diagnostic["p_off_n"],
+            diagnostic["thr"],
+            e_bins,
+            n_off_windows,
+        )
+        far = _binned_selection_efficiency_purity(
+            on_pairs_far,
+            off_pairs_far,
+            diagnostic["p_on_f"],
+            diagnostic["p_off_f"],
+            diagnostic["thr"],
+            e_bins,
+            n_off_windows,
+        )
+        threshold, tag = diagnostic["thr"], diagnostic["tag"]
+
+        ax1.errorbar(
+            e_centers[near["ok"]] - 0.03, near["eff"][near["ok"]],
+            yerr=near["eff_err"][near["ok"]], fmt="o", color="tab:blue",
+            ms=4.5, label="Near",
+        )
+        ax1.errorbar(
+            e_centers[far["ok"]] + 0.03, far["eff"][far["ok"]],
+            yerr=far["eff_err"][far["ok"]], fmt="s", color="tab:red",
+            ms=4.2, alpha=0.85, label="Far",
+        )
+        ax1.axhline(diagnostic["eff_n_thr"], color="tab:blue", linestyle=":", lw=1.2, alpha=0.7)
+        ax1.set_ylabel(r"Signal Efficiency $\varepsilon(E_1)$")
+        ax1.set_title(f"{tag}: Efficiency vs. Prompt Energy ($T^* = {threshold:.4f}$)")
+        ax1.set_ylim(0.70, 1.10)
+        ax1.legend()
+        ax1.grid(alpha=0.3)
+
+        ax2.errorbar(
+            e_centers[near["ok"]] - 0.03, near["pur"][near["ok"]],
+            yerr=near["pur_err"][near["ok"]], fmt="o", color="tab:blue",
+            ms=4.5, label="Near Purity",
+        )
+        ax2.errorbar(
+            e_centers[far["ok"]] + 0.03, far["pur"][far["ok"]],
+            yerr=far["pur_err"][far["ok"]], fmt="s", color="tab:red",
+            ms=4.2, alpha=0.85, label="Far Purity",
+        )
+        ax2.axvline(3.0, color="gray", linestyle="--", lw=1.1, label="Radioactivity edge (~3 MeV)")
+        ax2.set_ylabel("Purity per Energy Bin")
+        ax2.set_title(f"{tag}: Purity vs. Prompt Energy ($T^* = {threshold:.4f}$)")
+        ax2.set_ylim(0.50, 1.05)
+        ax2.legend()
+        ax2.grid(alpha=0.3)
+
+    axes[-1, 0].set_xlabel(r"Prompt Energy $E_1$ [MeV]")
+    axes[-1, 1].set_xlabel(r"Prompt Energy $E_1$ [MeV]")
+    fig.tight_layout()
+    plt.show()
+    figures.append(fig)
+
+    fine_bins = np.linspace(0.7, 9.5, 89)
+    fine_centers = 0.5 * (fine_bins[:-1] + fine_bins[1:])
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8), sharex=True, sharey=True)
+    model_styles = [("tab:blue", "-", 1.8), ("tab:orange", "--", 1.8)]
+    far_styles = [("tab:red", "-", 1.8), ("tab:purple", "--", 1.8)]
+    detector_panels = [
+        (axes[0], "Near Detector", on_pairs_near, off_pairs_near, "p_on_n", "p_off_n", model_styles),
+        (axes[1], "Far Detector", on_pairs_far, off_pairs_far, "p_on_f", "p_off_f", far_styles),
+    ]
+    for ax, title, df_on, df_off, key_on, key_off, styles in detector_panels:
+        h_raw, _ = np.histogram(df_on["E_1"], bins=fine_bins)
+        h_acc, _ = np.histogram(df_off["E_1"], bins=fine_bins)
+        ax.step(
+            fine_centers, np.maximum(h_raw, 0.5), where="mid", color="black",
+            lw=1.4, label="All on-time pairs",
+        )
+        ax.step(
+            fine_centers, np.maximum(h_acc / n_off_windows, 0.5), where="mid",
+            color="gray", lw=1.2, linestyle=":", label="All accidentals (off / K)",
+        )
+        for diagnostic, (color, linestyle, linewidth) in zip(cache, styles):
+            selected_on = diagnostic[key_on] >= diagnostic["thr"]
+            selected_off = diagnostic[key_off] >= diagnostic["thr"]
+            h_on, _ = np.histogram(df_on.loc[selected_on, "E_1"], bins=fine_bins)
+            h_off, _ = np.histogram(df_off.loc[selected_off, "E_1"], bins=fine_bins)
+            h_signal = h_on - h_off / n_off_windows
+            positive = h_signal > 0
+            ax.step(
+                fine_centers[positive], h_signal[positive], where="mid",
+                color=color, linestyle=linestyle, lw=linewidth,
+                label=f"{diagnostic['tag']} IBDs ($T^*={diagnostic['thr']:.3f}$)",
+            )
+        ax.set_yscale("log")
+        ax.set_ylim(1.0, None)
+        ax.set_xlabel(r"Prompt Energy $E_1$ [MeV]")
+        ax.set_title(f"{title}: Before vs. After Selection (A & B)")
+        ax.legend(fontsize=8.5)
+        ax.grid(alpha=0.3, which="both")
+    axes[0].set_ylabel("Counts / 0.1 MeV (log scale)")
+    fig.tight_layout()
+    plt.show()
+    figures.append(fig)
+
+    e2_col = _resolve_diagnostic_column(
+        on_pairs_near, ["E_2", "E2", "Ed", "E_d", "E_delayed"], col_e2
+    )
+    dt_col = _resolve_diagnostic_column(
+        on_pairs_near, ["dt", "delta_t", "dt_us", "dt_ns", "d_t", "time_diff"], col_dt
+    )
+    dr_col = _resolve_diagnostic_column(
+        on_pairs_near, ["dr", "delta_r", "dist", "distance", "d_r", "r_diff"], col_dr
+    )
+    print(f"Matched physics columns -> E2: {e2_col} | dt: {dt_col} | dr: {dr_col}")
+
+    observable_styles = [
+        ("tab:blue", "o", "tab:red", "s"),
+        ("tab:cyan", "^", "tab:orange", "D"),
+    ]
+    fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.6))
+
+    ax = axes[0]
+    if e2_col is not None:
+        bins_e2 = np.linspace(1.4, 3.0, 41)
+        centers_e2 = 0.5 * (bins_e2[:-1] + bins_e2[1:])
+        for diagnostic, (color_near, marker_near, color_far, marker_far) in zip(cache, observable_styles):
+            selected_near_on = diagnostic["p_on_n"] >= diagnostic["thr"]
+            selected_near_off = diagnostic["p_off_n"] >= diagnostic["thr"]
+            selected_far_on = diagnostic["p_on_f"] >= diagnostic["thr"]
+            selected_far_off = diagnostic["p_off_f"] >= diagnostic["thr"]
+            density_near, error_near = _normalized_subtracted_histogram(
+                on_pairs_near.loc[selected_near_on, e2_col],
+                off_pairs_near.loc[selected_near_off, e2_col],
+                bins_e2, n_off_windows,
+            )
+            density_far, error_far = _normalized_subtracted_histogram(
+                on_pairs_far.loc[selected_far_on, e2_col],
+                off_pairs_far.loc[selected_far_off, e2_col],
+                bins_e2, n_off_windows,
+            )
+            ax.errorbar(
+                centers_e2, density_near, yerr=error_near, fmt=marker_near,
+                ms=3.2, color=color_near, alpha=0.85, label=f"{diagnostic['tag']} Near",
+            )
+            ax.errorbar(
+                centers_e2, density_far, yerr=error_far, fmt=marker_far,
+                ms=3.2, color=color_far, alpha=0.75, label=f"{diagnostic['tag']} Far",
+            )
+        ax.axvline(2.22, color="black", linestyle=":", lw=1.1, label="$n$H (2.22 MeV)")
+        ax.set_xlabel(f"Delayed Energy ({e2_col}) [MeV]")
+        ax.set_ylabel("Normalized Density [1 / MeV]")
+        ax.set_title("Delayed Energy After Subtraction")
+        ax.legend(fontsize=7.8)
+        ax.grid(alpha=0.3)
+    else:
+        ax.text(0.5, 0.5, "Set COL_E2 to delayed-energy column", ha="center", va="center")
+
+    ax = axes[1]
+    if dt_col is not None:
+        selected = cache[0]["p_on_n"] >= cache[0]["thr"]
+        median_dt = float(np.nanmedian(on_pairs_near.loc[selected, dt_col]))
+        scale_dt = 1e-3 if median_dt > 5e3 else (1e6 if median_dt < 1e-2 else 1.0)
+        bins_dt = np.linspace(0.0, 1500.0, 38)
+        centers_dt = 0.5 * (bins_dt[:-1] + bins_dt[1:])
+        for diagnostic, (color_near, marker_near, color_far, marker_far) in zip(cache, observable_styles):
+            selected_near_on = diagnostic["p_on_n"] >= diagnostic["thr"]
+            selected_near_off = diagnostic["p_off_n"] >= diagnostic["thr"]
+            selected_far_on = diagnostic["p_on_f"] >= diagnostic["thr"]
+            selected_far_off = diagnostic["p_off_f"] >= diagnostic["thr"]
+            density_near, error_near = _normalized_subtracted_histogram(
+                on_pairs_near.loc[selected_near_on, dt_col].to_numpy(float) * scale_dt,
+                off_pairs_near.loc[selected_near_off, dt_col].to_numpy(float) * scale_dt,
+                bins_dt, n_off_windows,
+            )
+            density_far, error_far = _normalized_subtracted_histogram(
+                on_pairs_far.loc[selected_far_on, dt_col].to_numpy(float) * scale_dt,
+                off_pairs_far.loc[selected_far_off, dt_col].to_numpy(float) * scale_dt,
+                bins_dt, n_off_windows,
+            )
+            positive_near, positive_far = density_near > 0, density_far > 0
+            ax.errorbar(
+                centers_dt[positive_near], density_near[positive_near],
+                yerr=error_near[positive_near], fmt=marker_near, ms=3.2,
+                color=color_near, alpha=0.85, label=f"{diagnostic['tag']} Near",
+            )
+            ax.errorbar(
+                centers_dt[positive_far], density_far[positive_far],
+                yerr=error_far[positive_far], fmt=marker_far, ms=3.2,
+                color=color_far, alpha=0.75, label=f"{diagnostic['tag']} Far",
+            )
+        ax.set_yscale("log")
+        ax.set_xlabel(r"Coincidence Time $\Delta t$ [$\mu$s]")
+        ax.set_ylabel(r"Normalized Density [1 / $\mu$s]")
+        ax.set_title(r"Coincidence Time ($\tau \approx 200\ \mu$s)")
+        ax.legend(fontsize=7.8)
+        ax.grid(alpha=0.3, which="both")
+    else:
+        ax.text(0.5, 0.5, "Set COL_DT to coincidence-time column", ha="center", va="center")
+
+    ax = axes[2]
+    if dr_col is not None:
+        selected = cache[0]["p_on_n"] >= cache[0]["thr"]
+        high_dr = float(np.nanpercentile(on_pairs_near.loc[selected, dr_col], 99.5))
+        bins_dr = np.linspace(0.0, high_dr, 40)
+        centers_dr = 0.5 * (bins_dr[:-1] + bins_dr[1:])
+        for diagnostic, (color_near, marker_near, color_far, marker_far) in zip(cache, observable_styles):
+            selected_near_on = diagnostic["p_on_n"] >= diagnostic["thr"]
+            selected_near_off = diagnostic["p_off_n"] >= diagnostic["thr"]
+            selected_far_on = diagnostic["p_on_f"] >= diagnostic["thr"]
+            selected_far_off = diagnostic["p_off_f"] >= diagnostic["thr"]
+            density_near, error_near = _normalized_subtracted_histogram(
+                on_pairs_near.loc[selected_near_on, dr_col].to_numpy(float),
+                off_pairs_near.loc[selected_near_off, dr_col].to_numpy(float),
+                bins_dr, n_off_windows,
+            )
+            density_far, error_far = _normalized_subtracted_histogram(
+                on_pairs_far.loc[selected_far_on, dr_col].to_numpy(float),
+                off_pairs_far.loc[selected_far_off, dr_col].to_numpy(float),
+                bins_dr, n_off_windows,
+            )
+            ax.errorbar(
+                centers_dr, density_near, yerr=error_near, fmt=marker_near,
+                ms=3.2, color=color_near, alpha=0.85, label=f"{diagnostic['tag']} Near",
+            )
+            ax.errorbar(
+                centers_dr, density_far, yerr=error_far, fmt=marker_far,
+                ms=3.2, color=color_far, alpha=0.75, label=f"{diagnostic['tag']} Far",
+            )
+        ax.set_xlabel(f"Prompt–Delayed Distance ({dr_col})")
+        ax.set_ylabel("Normalized Density")
+        ax.set_title("Spatial Separation After Subtraction")
+        ax.legend(fontsize=7.8)
+        ax.grid(alpha=0.3)
+    else:
+        ax.text(0.5, 0.5, "Set COL_DR to distance column", ha="center", va="center")
+
+    fig.tight_layout()
+    plt.show()
+    figures.append(fig)
+
+    score_bins = np.linspace(0.0, 1.0, 51)
+    score_centers = 0.5 * (score_bins[:-1] + score_bins[1:])
+    fig, axes = plt.subplots(
+        1, len(cache), figsize=(6.3 * len(cache), 4.6), sharex=True, sharey=True
+    )
+    axes = np.atleast_1d(axes)
+    for ax, diagnostic in zip(axes, cache):
+        h_near_on, _ = np.histogram(diagnostic["p_on_n"], bins=score_bins)
+        h_near_off, _ = np.histogram(diagnostic["p_off_n"], bins=score_bins)
+        h_far_on, _ = np.histogram(diagnostic["p_on_f"], bins=score_bins)
+        h_far_off, _ = np.histogram(diagnostic["p_off_f"], bins=score_bins)
+
+        ax.step(
+            score_centers, np.maximum(h_near_on, 0.5), where="mid",
+            color="tab:blue", lw=1.6, label="Near on-time",
+        )
+        ax.step(
+            score_centers, np.maximum(h_near_off / n_off_windows, 0.5), where="mid",
+            color="tab:blue", lw=1.2, linestyle="--", alpha=0.75, label="Near off / K",
+        )
+        ax.step(
+            score_centers, np.maximum(h_far_on, 0.5), where="mid",
+            color="tab:red", lw=1.6, label="Far on-time",
+        )
+        ax.step(
+            score_centers, np.maximum(h_far_off / n_off_windows, 0.5), where="mid",
+            color="tab:red", lw=1.2, linestyle="--", alpha=0.75, label="Far off / K",
+        )
+        ax.axvline(
+            diagnostic["thr"], color="black", linestyle=":", lw=1.4,
+            label=rf"$T^* = {diagnostic['thr']:.4f}$",
+        )
+        ax.set_yscale("log")
+        ax.set_ylim(1.0, None)
+        ax.set_xlabel(r"Raw Classifier Score $p_0$")
+        ax.set_title(f"{diagnostic['tag']}: Raw Score Distribution (On vs. Off / K)")
+        ax.legend(ncol=2, fontsize=8)
+        ax.grid(alpha=0.3, which="both")
+    axes[0].set_ylabel("Counts / 0.02 (log scale)")
+    fig.tight_layout()
+    plt.show()
+    figures.append(fig)
+
+    return tuple(figures)

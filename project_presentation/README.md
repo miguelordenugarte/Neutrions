@@ -62,3 +62,31 @@ Positive bins indicate an on-time excess; negative bins indicate more
 exposure-normalized off-time candidates. This estimates excess over accidental
 background only. The function returns the Matplotlib axes; use `ax.figure` to
 save the plot.
+
+## Selection diagnostics
+
+`plot_selection_diagnostics` contains the reusable plots for comparing
+classifier-selection efficiency, purity, prompt-energy spectra, selected
+physics observables, and score distributions for near/far detectors. The
+notebook remains responsible for model predictions and metric calculations;
+pass those precomputed results to the plotting function:
+
+```python
+from visualization import plot_selection_diagnostics
+
+figures = plot_selection_diagnostics(
+    cache,
+    on_pairs_near,
+    off_pairs_near,
+    on_pairs_far,
+    off_pairs_far,
+    n_off_windows=K,
+    thresholds=cuts,
+    e_bins=e_bins,
+    e_centers=e_centers,
+)
+```
+
+The function returns the five Matplotlib figures. Optional `col_e2`, `col_dt`,
+and `col_dr` arguments override its automatic column detection for the
+delayed-energy, coincidence-time, and prompt-delayed-distance panels.
