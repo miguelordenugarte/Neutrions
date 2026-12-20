@@ -1,8 +1,7 @@
 # Presentation workspace
 
-This is a clean starter workspace, separate from the existing code in
-[`project_development/`](../project_development/). Its Python environment has
-no Neutrions package or legacy project dependencies installed.
+This is the active workspace for the Neutrions presentation analysis. Its
+Python environment is isolated from system Python packages.
 
 Activate the environment from the repository root:
 
@@ -10,10 +9,8 @@ Activate the environment from the repository root:
 source project_presentation/.venv/bin/activate
 ```
 
-Raw input data is available under `data/raw/`. The raw files are hard-linked
-to `project_development/data/raw/` to avoid duplicating their disk usage;
-modifying a linked file's contents affects both workspaces. Processed data and
-outputs for new presentation work belong in `data/processed/` and `outputs/`.
+Raw input data is available under `data/raw/`. Processed data and generated
+outputs belong in `data/processed/` and `outputs/`.
 
 ## Joint feature plots
 
